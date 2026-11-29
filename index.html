@@ -4717,7 +4717,7 @@ const WISSEN_ST_T = {};
 /* KARTE_GEO: als JSON ausgelagert, wird beim ersten Zugriff gelesen */
 /* ZEIT_NETZ: als JSON ausgelagert, wird beim ersten Zugriff gelesen */
 /* XLINK: als JSON ausgelagert, wird beim ersten Zugriff gelesen */
-const APP_VERSION = '2026-11-29h · Leere KI-Antworten abgefangen (Debatte)';
+const APP_VERSION = '2026-11-29i · Wissens-Creator robuster (Wiederholen, Reparatur abgeschnittener Antworten)';
 const chevSVG = '<svg class="chev" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>';
 
 /* ===== MEGA-LISTEN — Daten ===== */
@@ -30792,13 +30792,39 @@ function crInject(){
 })();
 
 /* ---------- KI-Aufrufe ---------- */
-async function crAsk(system, user, maxTokens){
-  if (tutorCount() >= TUTOR_DAY_CAP) throw new Error('cap');
-  const raw = await tutorCall(system, [{ role: 'user', content: user }], maxTokens || 1000);
-  tutorBump();
-  const i = raw.indexOf('{'), j = raw.lastIndexOf('}'); if (i < 0 || j < i) throw new Error('format');
-  return JSON.parse(raw.slice(i, j + 1));
+/* JSON aus einer KI-Antwort holen – tolerant gegenüber Codeblöcken, typografischen Anführungszeichen und abgeschnittenem Ende */
+function crParse(raw){
+  let t = String(raw || '').replace(/```(?:json)?/gi, '').trim();
+  const i = t.indexOf('{'); if (i < 0) throw new Error('format');
+  t = t.slice(i);
+  const tryP = x => { try { return JSON.parse(x); } catch(e){ return undefined; } };
+  let j = t.lastIndexOf('}'), r = j > 0 ? tryP(t.slice(0, j + 1)) : undefined; if (r !== undefined) return r;
+  r = tryP(t.slice(0, j + 1).replace(/[\u201C\u201D]/g, '\\"')); if (r !== undefined) return r;
+  /* abgeschnitten: bis zum letzten vollständigen Objekt kürzen und Klammern schließen */
+  for (let k = t.length; k > 1; k--){
+    if (t[k - 1] !== '}') continue;
+    let cut = t.slice(0, k), st = [], q = false, esc = false;
+    for (const ch of cut){ if (esc){ esc = false; continue; } if (ch === '\\'){ esc = true; continue; } if (ch === '"'){ q = !q; continue; } if (q) continue; if (ch === '{' || ch === '[') st.push(ch); else if (ch === '}' || ch === ']') st.pop(); }
+    if (q) continue;
+    const fixed = cut + st.reverse().map(c => c === '{' ? '}' : ']').join('');
+    r = tryP(fixed); if (r !== undefined) return r;
+    if (t.length - k > 4000) break;
+  }
+  throw new Error('format');
 }
+async function crAsk(system, user, maxTokens, tries){
+  let last;
+  for (let n = 0; n < (tries || 2); n++){
+    if (tutorCount() >= TUTOR_DAY_CAP) throw new Error('cap');
+    try {
+      const raw = await tutorCall(system, [{ role: 'user', content: user }], maxTokens || 1400);
+      tutorBump();
+      return crParse(raw);
+    } catch(e){ last = e; CR_LASTERR = (e && e.message) || String(e); if (e.message === 'cap' || e.message === 'nochat' || !navigator.onLine) throw e; }
+  }
+  throw last;
+}
+let CR_LASTERR = '';
 const CR_RULES = `Regeln für alle Inhalte:
 - Deutsch, klar und lebendig, für neugierige Erwachsene. Kein Markdown, keine Aufzählungszeichen, keine Emojis.
 - Nur gesichertes Wissen. Jahreszahlen, Zahlen, Namen und Zitate nur, wenn du dir sicher bist – sonst weglassen oder allgemein formulieren. Nichts erfinden.
@@ -30813,7 +30839,7 @@ Niveau: ${level === 'fort' ? 'Fortgeschritten – Grundbegriffe dürfen vorausge
 Ordne das Thema genau einer Kategorie zu: ${CR_CATS.map(c => c[0] + ' = ' + c[1]).join(', ')}.
 Wenn das Thema unverständlich, zu schmal für einen Lernpfad, eine reine Meinungsfrage oder schädlich ist, antworte nur mit {"fehler":"kurze Begründung auf Deutsch"}.
 Sonst antworte NUR mit JSON:
-{"titel":"prägnanter Titel","untertitel":"was man lernt, höchstens 90 Zeichen","kategorie":"ID","stationen":[{"titel":"…","ziel":"was man danach weiß, ein Satz","bild":"Titel eines passenden deutschen Wikipedia-Artikels"}]}`, 'Thema: ' + topic, 1000);
+{"titel":"prägnanter Titel","untertitel":"was man lernt, höchstens 90 Zeichen","kategorie":"ID","stationen":[{"titel":"…","ziel":"was man danach weiß, ein Satz","bild":"Titel eines passenden deutschen Wikipedia-Artikels"}]}`, 'Thema: ' + topic, 1200);
 }
 async function crStation(O, k, level){
   const S = O.stationen[k];
@@ -30823,8 +30849,8 @@ Alle Stationen: ${O.stationen.map((s, i) => `${i + 1}. ${s.titel}`).join(' | ')}
 Diese Station: ${k + 1}. „${S.titel}“ – Ziel: ${S.ziel}
 Niveau: ${level === 'fort' ? 'fortgeschritten' : 'Einsteiger'}. Wiederhole nichts, was in andere Stationen gehört.
 ${CR_RULES}
-Schreib 4 Lektionsseiten. Jede Seite: Überschrift (höchstens 6 Wörter), Text mit 2 bis 4 Sätzen (höchstens 60 Wörter), ein Merksatz (ein Satz, das Wichtigste der Seite). Dazu eine kuriose, wahre Tatsache zum Thema der Station (ein Satz).
-Antworte NUR mit JSON: {"lektion":[{"ueberschrift":"…","text":"…","merke":"…"}],"kurios":"…"}`, 'Bitte schreiben.', 1000);
+Schreib 4 Lektionsseiten. Jede Seite: Überschrift (höchstens 6 Wörter), Text mit 2 bis 4 Sätzen (höchstens 55 Wörter), ein Merksatz (ein Satz, das Wichtigste der Seite). Dazu eine kuriose, wahre Tatsache zum Thema der Station (ein Satz).
+Verwende in Texten keine geraden Anführungszeichen ("), sondern „ und “. Antworte NUR mit JSON: {"lektion":[{"ueberschrift":"…","text":"…","merke":"…"}],"kurios":"…"}`, 'Bitte schreiben.', 1400);
 }
 async function crExercises(O, k, lek){
   return crAsk(`Du erstellst Übungen zu einer Lernstation in einer deutschen Lern-App. Alle Fragen müssen sich eindeutig aus dem LERNTEXT beantworten lassen. Keine Fangfragen, keine doppeldeutigen Antworten. Falsche Antwortoptionen sind plausibel, aber eindeutig falsch.
@@ -30835,7 +30861,7 @@ Erstelle genau 6 Übungen:
 Antworte NUR mit JSON: {"uebungen":[…]}
 
 LERNTEXT (Station „${O.stationen[k].titel}“):
-${lek.map(p => `${p.ueberschrift}: ${p.text} Merke: ${p.merke}`).join('\n')}`, 'Bitte erstellen.', 1000);
+${lek.map(p => `${p.ueberschrift}: ${p.text} Merke: ${p.merke}`).join('\n')}`, 'Bitte erstellen.', 1400);
 }
 async function crCheck(path){
   const pages = []; path.stationen.forEach((s, i) => s.lektion.forEach((p, j) => pages.push(`[${i + 1}-${j + 1}] ${p.ueberschrift}: ${p.text} Merke: ${p.merke}`)));
@@ -30930,9 +30956,9 @@ async function crRun(topic, depth, level, back){
     const worker = async () => {
       while (next < O.stationen.length){
         const k = next++;
-        const L = await crStation(O, k, level);
+        let L; try { L = await crStation(O, k, level); } catch(e){ if (e.message === 'cap' || e.message === 'nochat') throw e; J.step += 2; J.msg = `Station ${k + 1} übersprungen`; upd(); continue; }
         const lek = (L.lektion || []).filter(p => p && p.text).slice(0, 5).map(p => ({ ueberschrift: crClean(p.ueberschrift, 70), text: crClean(p.text, 520), merke: crClean(p.merke, 220) }));
-        if (lek.length < 2) throw new Error('format');
+        if (lek.length < 2){ J.step += 2; continue; }
         J.step++; J.msg = `Station ${k + 1}: Übungen …`; upd();
         let ue = [];
         try { const E = await crExercises(O, k, lek); ue = (E.uebungen || []).map(crValidEx).filter(Boolean); } catch(e){ if (e.message === 'cap') throw e; }
@@ -30958,8 +30984,9 @@ async function crRun(topic, depth, level, back){
   } catch(e){
     J.done = true; if (CR_JOB === J) CR_JOB = null;
     if (!document.querySelector('.cr-bar')) return;
-    const msg = e.why ? `Dazu kann ich keinen Lernpfad bauen: ${e.why}` : e.message === 'cap' ? 'Die KI-Anfragen für heute sind aufgebraucht. Morgen geht es weiter.' : e.message === 'voll' ? 'Der Speicher ist voll. Lösch ein älteres eigenes Thema.' : e.message === 'nochat' ? 'Der KI-Worker antwortet nicht auf /chat.' : !navigator.onLine ? 'Keine Internetverbindung.' : 'Die KI hat nicht wie erwartet geantwortet. Versuch es noch einmal – eventuell mit einem etwas anderen Thema.';
-    nsMain(`${nsTop('Wissens-Creator')}<div class="ns-end"><h2>Das hat nicht geklappt</h2><p>${nsEsc(msg)}</p><button class="zeit-continue" id="crBack">Zurück</button></div>`);
+    const msg = e.why ? `Dazu kann ich keinen Lernpfad bauen: ${e.why}` : e.message === 'cap' ? 'Die KI-Anfragen für heute sind aufgebraucht. Morgen geht es weiter.' : e.message === 'voll' ? 'Der Speicher ist voll. Lösch ein älteres eigenes Thema.' : e.message === 'nochat' ? 'Der KI-Worker antwortet nicht auf /chat.' : !navigator.onLine ? 'Keine Internetverbindung.' : 'Die KI hat nicht wie erwartet geantwortet. Versuch es noch einmal – eventuell mit „Kompakt“.';
+    const det = CR_LASTERR || e.message || '';
+    nsMain(`${nsTop('Wissens-Creator')}<div class="ns-end"><h2>Das hat nicht geklappt</h2><p>${nsEsc(msg)}</p>${det ? `<p class="cr-note">Technisches Detail: ${nsEsc(det)}</p>` : ''}<button class="zeit-continue" id="crBack">Zurück</button></div>`);
     nsWire(back); document.getElementById('crBack').onclick = () => openCreator(back);
   }
 }
