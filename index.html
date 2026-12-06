@@ -4459,7 +4459,7 @@ const WISSEN_ST_T = {};
 /* KARTE_GEO: als JSON ausgelagert, wird beim ersten Zugriff gelesen */
 /* ZEIT_NETZ: als JSON ausgelagert, wird beim ersten Zugriff gelesen */
 /* XLINK: als JSON ausgelagert, wird beim ersten Zugriff gelesen */
-const APP_VERSION = '2026-12-07a · Einstufungstest für Jahreszahlen, Töne, aufgeräumtes Design';
+const APP_VERSION = '2026-12-07b · Kurze Runden à 5 Minuten, gemessene Zeit pro Karte, Standardbudget 10 Minuten';
 const chevSVG = '<svg class="chev" viewBox="0 0 24 24"><path d="m9 18 6-6-6-6"/></svg>';
 
 /* ===== MEGA-LISTEN — Daten ===== */
@@ -31890,6 +31890,131 @@ function fxSound(kind){
     return r;
   };
   try { ['fx_sound'].forEach(k => { if (!BK_KEYS.includes(k)) BK_KEYS.push(k); }); } catch(e){}
+})();
+</script>
+
+<style>
+.bt-info{ text-align:center; color:var(--ink-dim); font-size:14px; margin:8px 0 2px; line-height:1.45; }
+.bt-info b{ color:var(--ink); }
+.bt-dots{ display:flex; justify-content:center; gap:6px; margin:10px 0 4px; }
+.bt-dots i{ width:28px; height:8px; border-radius:999px; background:var(--bg-active); }
+.bt-dots i.on{ background:var(--ok); }
+.bt-done{ background:var(--bg-panel); border:1px solid var(--line); border-radius:var(--r-card, 22px); padding:22px 18px; text-align:center; margin:4px 0 14px; box-shadow:var(--e1); }
+.bt-done h3{ font-size:22px; margin:8px 0 6px; }
+.bt-done p{ color:var(--ink-dim); font-size:14.5px; line-height:1.45; }
+.bt-done .bt-actions{ display:grid; gap:10px; margin-top:16px; }
+.bt-done .ds-medal{ width:84px; height:84px; margin:0 auto; }
+.bt-done .ds-medal svg{ width:42px; height:42px; }
+</style>
+<script>
+/* ==========================================================================
+   KURZE RUNDEN statt eines Bergs
+   1) Gemessene statt geschätzte Zeit: Die App misst, wie lange du wirklich pro
+      Karte brauchst (Frage + Rückmeldung lesen), und rechnet damit Tagesbudget
+      und Rundengröße. Vorher galten pauschal 10 s pro Jahreszahl – real sind es
+      oft 20–30 s, deshalb passten zu viele Karten „rechnerisch“ in den Tag.
+   2) Wiederholen in Häppchen von ca. 5 Minuten: Der Hauptknopf startet eine
+      kurze Runde über alle Bereiche; danach Pause oder nächste Runde.
+   3) Standardbudget 10 Minuten (wer selbst etwas eingestellt hat, behält es).
+   ========================================================================== */
+const BT_SEC = 300, BT_TM_KEY = 'ldl_tm';
+try { if (!BK_KEYS.includes(BT_TM_KEY)) BK_KEYS.push(BT_TM_KEY); } catch(e){}
+LDL_DEF.min = 10;
+const BT_DEFAULT = { zeit:20, pers:20, spiel:12 };
+function btTimes(){ try { return JSON.parse(localStorage.getItem(BT_TM_KEY) || '{}') || {}; } catch(e){ return {}; } }
+function btAdd(area, sec){
+  if (!(sec >= 3 && sec <= 120)) return;            // Pausen und Ablenkungen nicht mitzählen
+  const T = btTimes(); const a = T[area] = T[area] || []; a.push(Math.round(sec * 10) / 10); while (a.length > 60) a.shift();
+  try { localStorage.setItem(BT_TM_KEY, JSON.stringify(T)); } catch(e){}
+  btApply();
+}
+const btMedian = a => { const s = a.slice().sort((x, y) => x - y); return s.length ? s[s.length >> 1] : null; };
+/* gemessene Sekunden pro Karte in die Budget-Rechnung übernehmen (ab 8 Messungen) */
+function btApply(){
+  const T = btTimes();
+  Object.keys(BT_DEFAULT).forEach(a => {
+    const m = T[a] && T[a].length >= 8 ? btMedian(T[a]) : null;
+    LDL_COST[a] = Math.round(m || BT_DEFAULT[a]);
+  });
+  // eine Antwort-Messung für Personen und Spiel-Fehler aus allen Quiz-Antworten
+  if (T.any && T.any.length >= 8){ const m = btMedian(T.any); LDL_COST.pers = Math.max(LDL_COST.pers, Math.round(m)); LDL_COST.spiel = Math.max(8, Math.round(m)); }
+}
+btApply();
+/* Messen: Jahreszahlen von Karte zu Karte (inkl. Lesen der Rückmeldung) */
+(function(){
+  let last = 0, sess = null;
+  const _r = renderZeitLern;
+  renderZeitLern = function(){
+    const now = performance.now();
+    if (zeitSession && zeitSession === sess && last && zeitSession.idx > 0) btAdd('zeit', (now - last) / 1000);
+    sess = zeitSession; last = now;
+    return _r.apply(this, arguments);
+  };
+  const _s = zeitLernSummary;
+  zeitLernSummary = function(){ const now = performance.now(); if (zeitSession === sess && last) btAdd('zeit', (now - last) / 1000); last = 0; sess = null; return _s.apply(this, arguments); };
+  /* alle anderen Quiz-Antworten: Abstand zwischen zwei Rückmeldungen */
+  let lastAns = 0;
+  const _h = fxHaptic;
+  fxHaptic = function(){ const now = performance.now(); if (lastAns && !document.querySelector('#main .zeit-quiz.ds-lern')) btAdd('any', (now - lastAns) / 1000); lastAns = now; return _h.apply(this, arguments); };
+})();
+
+/* ---------- Häppchen in der Wiederholen-Zentrale ---------- */
+let BT = null;   // { t0, rounds } – laufende kurze Runde
+function btLeft(){ return BT ? Math.max(0, BT_SEC - (Date.now() - BT.t0) / 1000) : BT_SEC; }
+function btDueSec(){ try { return ldlForecastSec(ldlCollect(), 1).f[0]; } catch(e){ return 0; } }
+(function(){
+  const _rg = renderGedaechtnis;
+  renderGedaechtnis = function(){
+    let finished = false;
+    if (REP_FLOW && BT && btLeft() <= 20){ REP_FLOW = false; finished = true; BT.done = (BT.done || 0) + 1; }
+    const r = _rg.apply(this, arguments);
+    try {
+      const main = document.getElementById('main'), go = document.getElementById('repGo');
+      const sec = btDueSec(), rounds = Math.max(1, Math.ceil(sec / BT_SEC)), done = (BT && BT.done) || 0;
+      const dots = n => `<div class="bt-dots" aria-hidden="true">${Array.from({ length: Math.min(6, done + n) }, (_, i) => `<i class="${i < done ? 'on' : ''}"></i>`).join('')}</div>`;
+      if (go){
+        go.textContent = REP_FLOW ? `Weiter · noch ca. ${Math.max(1, Math.round(btLeft() / 60))} Min. in dieser Runde` : `Kurze Runde starten · ca. 5 Min.`;
+        go.onclick = () => { if (!REP_FLOW){ BT = { t0: Date.now(), done } ; } REP_FLOW = true; const A = memAreas(); const next = A.filter(a => a.faellig).sort((x, y) => y.faellig - x.faellig)[0]; if (next) memGo(next.k); };
+        const nx = main.querySelector('.rep-next');
+        const info = `<p class="bt-info">Heute noch <b>≈ ${Math.max(1, Math.round(sec / 60))} Min.</b> – ${rounds === 1 ? 'eine kurze Runde' : `${rounds} kurze Runden`}. Du kannst sie über den Tag verteilen.</p>${rounds > 1 || done ? dots(rounds) : ''}`;
+        if (nx) nx.insertAdjacentHTML('beforebegin', info); else go.insertAdjacentHTML('afterend', info);
+      }
+      if (finished){
+        const left = sec > 0;
+        const html = `<section class="bt-done" id="btDone"><div class="ds-medal ok"><svg viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg></div>
+          <h3>Runde geschafft!</h3>
+          <p>${left ? `Fünf Minuten gut investiert. Heute stehen noch ≈ ${Math.max(1, Math.round(sec / 60))} Min. an – jetzt weiter oder später, ganz wie du magst.` : 'Damit ist für heute alles wiederholt.'}</p>
+          <div class="bt-actions">${left ? `<button class="zeit-continue" id="btMore">Noch eine Runde · ca. 5 Min.</button>` : ''}<button class="zeit-continue outline" id="btLater">${left ? 'Später weitermachen' : 'Fertig'}</button></div></section>`;
+        const hero = main.querySelector('.gd-hero');
+        if (hero) hero.insertAdjacentHTML('beforebegin', html);
+        const goBtn = document.getElementById('repGo'); if (goBtn) goBtn.style.display = 'none';
+        try { fxSound('done'); } catch(e){}
+        const m = document.getElementById('btMore'); if (m) m.onclick = () => { BT = { t0: Date.now(), done: BT.done }; REP_FLOW = true; const A = memAreas(); const next = A.filter(a => a.faellig).sort((x, y) => y.faellig - x.faellig)[0]; if (next) memGo(next.k); else renderGedaechtnis(); };
+        document.getElementById('btLater').onclick = () => { nav2Go('heute'); };
+      }
+    } catch(e){ console.warn(e); }
+    return r;
+  };
+  /* innerhalb einer kurzen Runde: Sitzungen auf die verbleibende Zeit kürzen */
+  const _sz = startZeitLern;
+  startZeitLern = function(){
+    const r = _sz.apply(this, arguments);
+    try {
+      /* Runde = so viele Karten, wie in ca. 5 Minuten passen (in einer laufenden kurzen Runde: Restzeit) */
+      if (zeitSession && zeitSession.mode === 'lern' && zeitSession.queue && zeitSession.idx <= 0 && !HEUTE_RUN){
+        const sec = REP_FLOW && BT ? btLeft() : BT_SEC;
+        const n = Math.max(REP_FLOW && BT ? 3 : 8, Math.floor(sec / (LDL_COST.zeit || 20)));
+        if (zeitSession.queue.length > n){ zeitSession.queue = zeitSession.queue.slice(0, n); renderZeitLern(); }
+      }
+    } catch(e){ console.warn(e); }
+    return r;
+  };
+  const _tr = trReviewPool;
+  trReviewPool = function(cap){
+    let out = _tr.apply(this, arguments);
+    try { if (REP_FLOW && BT){ const n = Math.max(4, Math.floor(btLeft() / 12)); if (out.length > n) out = out.slice(0, n); } } catch(e){}
+    return out;
+  };
 })();
 </script>
 
